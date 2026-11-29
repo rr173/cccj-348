@@ -34,6 +34,9 @@ from .models import (
     ReportIn,
     SlotIn,
     SlotPlanOut,
+    StopOrderIn,
+    StopOrderOut,
+    StopPositionOut,
 )
 from .planner import (
     ContractSpec,
@@ -124,6 +127,69 @@ def _claim_items(conn: sqlite3.Connection, claim_id: int) -> list[sqlite3.Row]:
     )
 
 
+def _stop_order_row(conn: sqlite3.Connection, stop_order_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM stop_orders WHERE id = ?", (stop_order_id,)
+    ).fetchone()
+    if row is None:
+        raise ServiceError(404, "stop_order_not_found",
+                           f"unknown stop order {stop_order_id}")
+    return row
+
+
+def _stop_order_episodes(conn: sqlite3.Connection, stop_order_id: int) -> list[str]:
+    return [
+        row["episode_id"]
+        for row in conn.execute(
+            "SELECT episode_id FROM stop_order_episodes WHERE stop_order_id = ? "
+            "ORDER BY episode_id",
+            (stop_order_id,),
+        )
+    ]
+
+
+def _stop_pairs(
+    conn: sqlite3.Connection,
+) -> dict[tuple[str, str], set[str]]:
+    """``(creative, episode) -> {stop_order_id}`` for every accepted order."""
+    pairs: dict[tuple[str, str], set[str]] = {}
+    for row in conn.execute(
+        "SELECT so.creative_id, soe.episode_id, so.id "
+        "FROM stop_orders so JOIN stop_order_episodes soe "
+        "ON soe.stop_order_id = so.id"
+    ):
+        pairs.setdefault((row["creative_id"], row["episode_id"]), set()).add(
+            str(row["id"])
+        )
+    return pairs
+
+
+def _creatives_hit(
+    conn: sqlite3.Connection, pairs: dict[tuple[str, str], set[str]],
+    items: Iterable[sqlite3.Row], episode_id: str,
+) -> list[dict]:
+    """The items inside ``episode_id`` that any accepted order withdraws."""
+    hits = []
+    for item in items:
+        key = (item["creative_id"], episode_id)
+        if key in pairs:
+            hits.append({
+                "creative_id": item["creative_id"],
+                "position": item["position"],
+                "stop_order_ids": sorted(int(x) for x in pairs[key]),
+            })
+    return hits
+
+
+def _episode_of_slot(conn: sqlite3.Connection, slot_id: str) -> str:
+    row = conn.execute(
+        "SELECT episode_id FROM slots WHERE id = ?", (slot_id,)
+    ).fetchone()
+    if row is None:
+        raise ServiceError(404, "slot_not_found", f"unknown slot {slot_id!r}")
+    return row["episode_id"]
+
+
 def _plan_items(conn: sqlite3.Connection, plan_id: int) -> list[sqlite3.Row]:
     return list(
         conn.execute(
@@ -151,6 +217,11 @@ def _contract_accounting(
     yet.  They may still air, so a plan must not offer the same demand again.
     Items with a reported outcome - even ``not_played`` - are not pending: the
     segment has been dealt with and its capacity is gone.
+
+    A stop-confirmed position is different from both: it definitively never
+    aired *and* it has been taken off the player's playlist, so its pending
+    occupancy is gone before the report arrives (the report may follow minutes
+    later).  Without this the make-up could not be planned until then.
     """
     accounting: dict[str, dict[str, Any]] = {
         row["id"]: {"played": 0, "pending": 0, "played_by_episode": {}, "pending_by_episode": {}}
@@ -185,6 +256,12 @@ def _contract_accounting(
           AND NOT EXISTS (
               SELECT 1 FROM effective_facts ef
               WHERE ef.claim_id = ci.claim_id AND ef.position = ci.position
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM stop_confirmations sc
+              WHERE sc.claim_id = ci.claim_id
+                AND sc.claim_item_position = ci.position
+                AND sc.released = 1
           )
         GROUP BY ci.contract_id, s.episode_id
         """
@@ -459,7 +536,18 @@ class Service:
         contracts = _contract_specs(conn, accounting)
         contract_rows = {row["id"]: row for row in _contract_rows(conn)}
 
-        result = solve_lexicographic(slots, contracts, creatives)
+        # An accepted stop withdrawal fences its (creative, issue) pairs off
+        # from every new plan: those issues must never schedule the creative
+        # again.  Other compliant creatives of the same contract stay usable.
+        stop_pairs = _stop_pairs(conn)
+        withdrawn = set(stop_pairs)
+        # Prefer creatives that are not withdrawn anywhere, so a make-good
+        # does not land on a creative that some other issue has withdrawn -
+        # the returned position list can then always point at the item.
+        avoid = {creative_id for creative_id, _episode in withdrawn}
+
+        result = solve_lexicographic(slots, contracts, creatives,
+                                     suppress=withdrawn, avoid=avoid)
 
         revision = (
             conn.execute("SELECT COALESCE(MAX(revision), 0) AS r FROM plans").fetchone()["r"] + 1
@@ -649,6 +737,13 @@ class Service:
 
             # Validate every requested slot before writing anything, so a
             # partially-locked plan never yields a partial claim.
+            #
+            # Stop withdrawal: a segment that still contains a withdrawn
+            # creative must not be handed out.  One bad segment fails the
+            # whole batch - claiming is all-or-nothing, so a partially
+            # withdrawn claim is never written.
+            stop_pairs = _stop_pairs(conn)
+            blocked: list[dict] = []
             for slot_id in chosen:
                 existing = conn.execute(
                     "SELECT id FROM claims WHERE slot_id = ? AND active = 1", (slot_id,)
@@ -662,6 +757,20 @@ class Service:
                     raise ServiceError(
                         409, "slot_not_in_plan", f"plan has no items in {slot_id!r}"
                     )
+                hits = _creatives_hit(
+                    conn, stop_pairs,
+                    [i for i in items if i["slot_id"] == slot_id],
+                    _episode_of_slot(conn, slot_id),
+                )
+                if hits:
+                    blocked.append({"slot_id": slot_id, "withdrawn": hits})
+            if blocked:
+                raise ServiceError(
+                    409, "slot_withdrawn",
+                    "refusing the whole batch: segment(s) still contain "
+                    "withdrawn creative(s); re-plan before claiming",
+                    {"slots": blocked, "slot_ids": [b["slot_id"] for b in blocked]},
+                )
 
             created: list[int] = []
             for slot_id in chosen:
@@ -738,7 +847,19 @@ class Service:
             if payload.claim_id != claim_id:
                 raise ServiceError(422, "claim_mismatch", "body claim_id does not match path")
             released_cleanly = claim["status"] == "released"
-            if not released_cleanly and (
+            # A claim whose every unreported position was stop-confirmed is
+            # ``closed``; a late report is still the player's chance to say
+            # what actually aired (the broadcast truth wins).  The confirmed
+            # positions themselves are pinned to not_played by validation.
+            stop_closed = (
+                claim["status"] == "closed"
+                and claim["returned_at"] is None
+                and conn.execute(
+                    "SELECT 1 FROM stop_confirmations WHERE claim_id = ? LIMIT 1",
+                    (claim_id,),
+                ).fetchone() is not None
+            )
+            if not released_cleanly and not stop_closed and (
                 claim["status"] != "claimed" or claim["returned_at"] is not None
             ):
                 raise ServiceError(
@@ -839,6 +960,11 @@ class Service:
         been re-sold, refuse the correction outright: accepting it would mean
         two different breaks both claim the same seconds, and silently
         accepting the double-sale would be worse than a hard conflict.
+
+        Confirmed stop positions are excluded: the operator's broadcast truth
+        takes precedence over a stale "never played" confirmation, but the
+        confirmation itself is never rewritten (it keeps its outcome, only
+        its released occupancy was already returned and is not touched here).
         """
         aired = any(i.outcome in ("played", "short_play") for i in items)
         if not aired or claim["active"] == 1:
@@ -901,6 +1027,25 @@ class Service:
                 422, "incomplete_report",
                 f"report must cover every claimed item; missing positions {missing}",
             )
+        # A position confirmed stopped before the report is authoritative:
+        # it was never broadcast and is off the playlist, so a later report
+        # may not turn it into a play or a short play.  (A report that
+        # arrived first is handled by confirm_stop, which refuses then.)
+        confirmed = {
+            row["claim_item_position"]
+            for row in conn.execute(
+                "SELECT claim_item_position FROM stop_confirmations "
+                "WHERE claim_id = ?",
+                (claim["id"],),
+            )
+        }
+        cleaned = [
+            item.model_copy(update={"outcome": "not_played", "actual_seconds": None})
+            if item.position in confirmed
+            and item.outcome in ("played", "short_play")
+            else item
+            for item in cleaned
+        ]
         return sorted(cleaned, key=lambda i: i.position)
 
     def _write_report(self, conn, claim, report_key: str, kind: str,
@@ -1042,6 +1187,631 @@ class Service:
                     else "segment aired at least once; slot remains locked"
                 ),
             }
+
+    # -- stop / withdrawal orders ("撤播单") ------------------------------
+
+    def submit_stop_order(self, payload: StopOrderIn,
+                          actor: str = "operator") -> dict:
+        """Accept a withdrawal order, idempotently.
+
+        The same ``request_no`` with the same creative + issues returns the
+        original order (``replayed: true``).  The same number with different
+        content is refused.  Acceptance fences the (creative, issue) pairs off
+        from every future plan and from any not-yet-claimed segment that still
+        contains the creative; already-claimed segments are handled by the
+        player's stop confirmations.
+        """
+        signature = {
+            "creative_id": payload.creative_id,
+            "episode_ids": sorted(set(payload.episode_ids)),
+        }
+        digest = _json(signature)
+        with self.db.tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM stop_orders WHERE request_no = ?",
+                (payload.request_no,),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_hash"] != digest:
+                    raise ServiceError(
+                        409, "stop_order_conflict",
+                        f"stop order {payload.request_no!r} already exists with "
+                        "different content",
+                        {"existing": {
+                            "creative_id": existing["creative_id"],
+                            "episode_ids": _stop_order_episodes(conn, existing["id"]),
+                        }},
+                    )
+                return self._stop_order_out(conn, existing, replayed=True)
+
+            if conn.execute(
+                "SELECT 1 FROM creatives WHERE id = ?", (payload.creative_id,)
+            ).fetchone() is None:
+                raise ServiceError(404, "creative_not_found",
+                                   f"unknown creative {payload.creative_id!r}")
+            known = {row["id"] for row in conn.execute("SELECT id FROM episodes")}
+            missing = sorted(set(payload.episode_ids) - known)
+            if missing:
+                raise ServiceError(404, "episode_not_found",
+                                   f"unknown episodes: {missing}")
+
+            cursor = conn.execute(
+                "INSERT INTO stop_orders(request_no, creative_id, episode_ids, "
+                "payload_hash, status, accepted_at) VALUES (?,?,?,?,?,?)",
+                (payload.request_no, payload.creative_id,
+                 _json(signature["episode_ids"]), digest, "accepted", utcnow()),
+            )
+            stop_order_id = cursor.lastrowid
+            assert stop_order_id is not None
+            for episode_id in signature["episode_ids"]:
+                conn.execute(
+                    "INSERT INTO stop_order_episodes(stop_order_id, episode_id) "
+                    "VALUES (?,?)",
+                    (stop_order_id, episode_id),
+                )
+            self.db.audit(
+                conn, actor, "accept", "stop_order", str(stop_order_id),
+                {"request_no": payload.request_no, **signature},
+            )
+            row = conn.execute("SELECT * FROM stop_orders WHERE id = ?",
+                               (stop_order_id,)).fetchone()
+            return self._stop_order_out(conn, row, replayed=False)
+
+    def _stop_order_out(self, conn: sqlite3.Connection, row: sqlite3.Row,
+                        replayed: bool) -> dict:
+        out = StopOrderOut(
+            stop_order_id=row["id"],
+            request_no=row["request_no"],
+            creative_id=row["creative_id"],
+            episode_ids=_stop_order_episodes(conn, row["id"]),
+            status=row["status"],
+            accepted_at=row["accepted_at"],
+            replayed=replayed,
+        )
+        positions = self._stop_positions(conn, row["id"])
+        out.confirmed_positions = sum(
+            1 for p in positions if p.confirmation_id is not None
+        )
+        out.pending_positions = sum(
+            1 for p in positions if p.state == "pending_player"
+        )
+        out.released_occupancy = sum(
+            1 for p in positions if p.confirmation_id is not None and p.released
+        )
+        return out.model_dump()
+
+    def get_stop_order(self, stop_order_id: int) -> dict:
+        with self.db.read() as conn:
+            row = _stop_order_row(conn, stop_order_id)
+            return self._stop_order_out(conn, row, replayed=False)
+
+    def list_stop_orders(self) -> list[dict]:
+        with self.db.read() as conn:
+            rows = conn.execute("SELECT * FROM stop_orders ORDER BY id").fetchall()
+            return [self._stop_order_out(conn, row, replayed=False) for row in rows]
+
+    def _stop_positions(self, conn: sqlite3.Connection,
+                        stop_order_id: int) -> list[StopPositionOut]:
+        """Every claimed position the order can affect, plus its last outcome.
+
+        A position is one item inside a claimed segment whose creative is the
+        withdrawn creative and whose slot airs in an affected issue.  It is
+        ``pending_player`` until the player confirms it (or the player's own
+        report/return makes it moot); ``confirmed`` once a stop confirmation
+        was accepted; ``aired`` when the player's validated report says it did
+        air first - then the stop confirmation can no longer claim it.
+        """
+        order = _stop_order_row(conn, stop_order_id)
+        episode_ids = set(_stop_order_episodes(conn, stop_order_id))
+        positions: list[StopPositionOut] = []
+        claims = conn.execute(
+            """
+            SELECT c.* FROM claims c
+            JOIN slots s ON s.id = c.slot_id
+            WHERE s.episode_id IN ({})
+            ORDER BY c.id
+            """.format(",".join("?" for _ in episode_ids) or "NULL"),
+            tuple(episode_ids),
+        ).fetchall() if episode_ids else []
+        for claim in claims:
+            slot_episode = _episode_of_slot(conn, claim["slot_id"])
+            for item in _claim_items(conn, claim["id"]):
+                if item["creative_id"] != order["creative_id"]:
+                    continue
+                position = StopPositionOut(
+                    stop_order_id=stop_order_id,
+                    claim_id=claim["id"],
+                    slot_id=claim["slot_id"],
+                    episode_id=slot_episode,
+                    claim_item_position=item["position"],
+                    creative_id=item["creative_id"],
+                    contract_id=item["contract_id"],
+                    state="pending_player",
+                )
+                # The player's effective fact for this very position.
+                fact = conn.execute(
+                    "SELECT ev.* FROM effective_facts ef "
+                    "JOIN playback_events ev ON ev.id = ef.fact_id "
+                    "WHERE ef.claim_id = ? AND ef.position = ?",
+                    (claim["id"], item["position"]),
+                ).fetchone()
+                if fact is not None:
+                    # The player's report already settled this position.  A
+                    # report of a full or short play means it really aired;
+                    # a not_played report is the settled outcome too.
+                    position.state = (
+                        "aired" if fact["outcome"] in ("played", "short_play")
+                        else "reported"
+                    )
+                    position.outcome = fact["outcome"]
+                    position.facts = [{
+                        "fact_id": fact["id"],
+                        "report_id": fact["report_id"],
+                        "outcome": fact["outcome"],
+                        "counts": bool(fact["counts"]),
+                        "recorded_at": fact["recorded_at"],
+                    }]
+                confirmation = conn.execute(
+                    "SELECT * FROM stop_confirmations WHERE claim_id = ? "
+                    "AND claim_item_position = ?",
+                    (claim["id"], item["position"]),
+                ).fetchone()
+                if confirmation is not None:
+                    # A confirmation accepted before any report is the
+                    # authoritative "never aired" outcome.  If a report was
+                    # recorded first, the report keeps precedence (state
+                    # stays aired/reported) - a fact is never overwritten.
+                    position.confirmation_id = confirmation["id"]
+                    position.confirmed_at = confirmation["confirmed_at"]
+                    position.released = bool(confirmation["released"])
+                    if fact is None:
+                        position.state = "confirmed"
+                        position.outcome = "confirmed"
+                    position.recall = self._recall_for(conn, confirmation["id"])
+                elif claim["returned_at"] is not None:
+                    # A whole-segment return or a whole-segment report ends
+                    # the wait: nothing is left for the player to confirm.
+                    if fact is None:
+                        position.state = "closed"
+                        position.outcome = "returned"
+                positions.append(position)
+        return positions
+
+    def _recall_for(self, conn: sqlite3.Connection,
+                    confirmation_id: int) -> dict | None:
+        row = conn.execute(
+            "SELECT * FROM recall_placements WHERE confirmation_id = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (confirmation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        detail = json.loads(row["detail"])
+        return {
+            "outcome": row["outcome"],
+            "place": detail.get("place"),
+            "plan_id": row["plan_id"],
+            "detail": detail,
+        }
+
+    def list_stop_positions(self, stop_order_id: int) -> list[dict]:
+        with self.db.read() as conn:
+            _stop_order_row(conn, stop_order_id)
+            return [p.model_dump() for p in self._stop_positions(conn, stop_order_id)]
+
+    def list_all_stop_positions(self, claim_id: int | None = None) -> list[dict]:
+        """Every position any accepted order affects.
+
+        ``claim_id`` narrows it to one claimed segment, which is how a player
+        that just reconnected finds the positions its claim number must take
+        off the local playlist.
+        """
+        with self.db.read() as conn:
+            if claim_id is not None:
+                _claim_row(conn, claim_id)
+            out: list[dict] = []
+            for row in conn.execute("SELECT id FROM stop_orders ORDER BY id"):
+                out.extend(
+                    p.model_dump()
+                    for p in self._stop_positions(conn, row["id"])
+                    if claim_id is None or p.claim_id == claim_id
+                )
+            return out
+
+    def list_pending_stop_positions(self, claim_id: int | None = None) -> list[dict]:
+        """Every position still waiting for the player to confirm the stop."""
+        with self.db.read() as conn:
+            if claim_id is not None:
+                _claim_row(conn, claim_id)
+            out: list[dict] = []
+            for row in conn.execute("SELECT id FROM stop_orders ORDER BY id"):
+                for position in self._stop_positions(conn, row["id"]):
+                    if position.state != "pending_player":
+                        continue
+                    if claim_id is not None and position.claim_id != claim_id:
+                        continue
+                    out.append(position.model_dump())
+            return out
+
+    def confirm_stop(self, stop_order_id: int, payload: StopConfirmIn,
+                     actor: str = "player") -> dict:
+        """Record the player's per-position "never aired, off the playlist".
+
+        Only positions of the given claim that this order actually affects can
+        be confirmed.  A confirmation is idempotent; confirming the same
+        position via several overlapping orders still releases its pending
+        occupancy once.  It cannot be accepted once a report has already given
+        that position an effective fact - a stop confirmation never overrides
+        a recorded broadcast.  A confirmation itself creates no play and no
+        share.
+        """
+        with self.db.tx() as conn:
+            order = _stop_order_row(conn, stop_order_id)
+            claim = _claim_row(conn, payload.claim_id)
+            episode_ids = set(_stop_order_episodes(conn, stop_order_id))
+            slot_episode = _episode_of_slot(conn, claim["slot_id"])
+            if slot_episode not in episode_ids:
+                raise ServiceError(
+                    409, "stop_order_does_not_apply",
+                    f"stop order {stop_order_id} does not affect episode "
+                    f"{slot_episode!r}",
+                )
+            items = {i["position"]: i for i in _claim_items(conn, payload.claim_id)}
+            unknown = sorted(set(payload.positions) - set(items))
+            if unknown:
+                raise ServiceError(
+                    422, "unknown_position",
+                    f"claim {payload.claim_id} has no item at positions {unknown}",
+                )
+            wrong = sorted(
+                p for p in payload.positions
+                if items[p]["creative_id"] != order["creative_id"]
+            )
+            if wrong:
+                raise ServiceError(
+                    422, "creative_not_withdrawn",
+                    f"positions {wrong} do not hold the withdrawn creative "
+                    f"{order['creative_id']!r}",
+                )
+
+            created: list[int] = []
+            already: list[int] = []
+            for position in payload.positions:
+                existing = conn.execute(
+                    "SELECT 1 FROM stop_confirmations WHERE claim_id = ? "
+                    "AND claim_item_position = ?",
+                    (payload.claim_id, position),
+                ).fetchone()
+                if existing is not None:
+                    already.append(position)
+                    continue
+                fact = conn.execute(
+                    "SELECT * FROM effective_facts WHERE claim_id = ? AND position = ?",
+                    (payload.claim_id, position),
+                ).fetchone()
+                if fact is not None:
+                    raise ServiceError(
+                        409, "position_already_reported",
+                        f"claim {payload.claim_id} position {position} already has "
+                        "an effective broadcast outcome; a stop confirmation "
+                        "never overrides it",
+                        {"position": position, "outcome": fact["outcome"]},
+                    )
+                if claim["returned_at"] is not None:
+                    # The whole segment was already returned or reported: its
+                    # positions are no longer awaiting confirmation and follow
+                    # the existing return/report rules untouched.
+                    raise ServiceError(
+                        409, "claim_already_settled",
+                        f"claim {payload.claim_id} was already returned/reported; "
+                        "its positions are no longer pending confirmation",
+                    )
+                cursor = conn.execute(
+                    "INSERT INTO stop_confirmations(stop_order_id, claim_id, "
+                    "slot_id, claim_item_position, creative_id, contract_id, "
+                    "episode_id, confirmation_key, confirmed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (stop_order_id, payload.claim_id, claim["slot_id"], position,
+                     order["creative_id"], items[position]["contract_id"],
+                     slot_episode, payload.confirmation_id, utcnow()),
+                )
+                created.append(cursor.lastrowid)
+
+            self.db.audit(
+                conn, actor, "stop_confirm", "stop_order", str(stop_order_id),
+                {"claim_id": payload.claim_id, "positions": payload.positions,
+                 "already_confirmed": already,
+                 "confirmation_id": payload.confirmation_id},
+            )
+            # If every not-yet-reported position of this claim is now confirmed
+            # stopped, the claim's remaining obligation is settled.  The slot
+            # itself stays locked: one confirmed position never frees it and a
+            # whole-segment return follows the existing return rule.
+            self._refresh_claim_after_stop(conn, payload.claim_id)
+            recalled = sum(
+                self._release_occupancy(conn, confirmation_id, actor)
+                for confirmation_id in created
+            )
+            result_positions = [
+                p.model_dump() for p in self._stop_positions(conn, stop_order_id)
+                if p.claim_id == payload.claim_id
+                and p.claim_item_position in payload.positions
+            ]
+            return {
+                "stop_order_id": stop_order_id,
+                "claim_id": payload.claim_id,
+                "confirmation_id": payload.confirmation_id,
+                "confirmed": payload.positions,
+                "already_confirmed": already,
+                "released_occupancy": recalled,
+                "positions": result_positions,
+            }
+
+    def _refresh_claim_after_stop(self, conn: sqlite3.Connection,
+                                  claim_id: int) -> None:
+        """A fully stop-confirmed claim has nothing left awaiting a report.
+
+        The claim still holds the slot (its items were never broadcast but
+        the segment is not returned); marking it ``closed`` records that the
+        player is done with it.  A later report for the same claim is still
+        recorded - that is how "the player aired it before seeing the order"
+        is captured - but it can only mark the confirmed positions as not
+        played.
+        """
+        rows = _claim_items(conn, claim_id)
+        if not rows:
+            return
+        unreported = [
+            row for row in rows
+            if conn.execute(
+                "SELECT 1 FROM effective_facts WHERE claim_id = ? AND position = ?",
+                (claim_id, row["position"]),
+            ).fetchone() is None
+            and conn.execute(
+                "SELECT 1 FROM stop_confirmations WHERE claim_id = ? "
+                "AND claim_item_position = ?",
+                (claim_id, row["position"]),
+            ).fetchone() is None
+        ]
+        if unreported:
+            return
+        conn.execute(
+            "UPDATE claims SET status = 'closed' WHERE id = ? AND status = 'claimed'",
+            (claim_id,),
+        )
+
+    def _release_occupancy(self, conn: sqlite3.Connection, confirmation_id: int,
+                           actor: str) -> int:
+        """Release the stopped position's pending-play occupancy exactly once.
+
+        The stop confirmation frees the *demand* - the contract may place it
+        elsewhere - but it does not free the break's capacity: the whole
+        segment stays locked so no other material can be sold into those
+        seconds.  Several orders hitting one position release it once (the
+        ``released`` flag plus the uniqueness of (claim, position)).
+        """
+        row = conn.execute(
+            "SELECT * FROM stop_confirmations WHERE id = ?", (confirmation_id,)
+        ).fetchone()
+        if row is None or row["released"] == 1:
+            return 0
+        conn.execute(
+            "UPDATE stop_confirmations SET released = 1 WHERE id = ?",
+            (confirmation_id,),
+        )
+        self.db.audit(
+            conn, actor, "release_occupancy", "claim", str(row["claim_id"]),
+            {"confirmation_id": confirmation_id,
+             "position": row["claim_item_position"],
+             "contract_id": row["contract_id"]},
+        )
+        return 1 if row["contract_id"] is not None else 0
+
+    # -- recall / make-good ----------------------------------------------
+
+    def recall(self, stop_order_id: int | None = None,
+               actor: str = "operator") -> dict:
+        """Place the demand freed by confirmed stops, or report why not.
+
+        ``stop_order_id=None`` sweeps every order (the operator equivalent of
+        "reconcile all open make-goods").
+
+        Re-plans through the ordinary planner: original contract priorities,
+        episode windows, per-episode caps, capacity and exclusivity all stay
+        in force, and withdrawn (creative, issue) pairs are fenced off, so a
+        recalled play may use any *other* compliant creative of the same
+        contract.  Live claims stay untouched; only free breaks are used.  The
+        call is idempotent: a position that already found a home is not placed
+        twice, and one that could not be placed is retried on every call.
+        """
+        with self.db.tx() as conn:
+            if stop_order_id is None:
+                ids = [row["id"] for row in
+                       conn.execute("SELECT id FROM stop_orders ORDER BY id")]
+            else:
+                _stop_order_row(conn, stop_order_id)
+                ids = [stop_order_id]
+            pending = [row for oid in ids
+                       for row in self._pending_recalls(conn, oid)]
+            if not pending:
+                return {"stop_order_id": stop_order_id, "plan_id": None,
+                        "recalled": [], "revised": False}
+            if not _slot_rows(conn, free_only=True):
+                # Nothing free to plan into: report it instead of churning a
+                # new plan revision; a later call retries once a break frees.
+                return {
+                    "stop_order_id": stop_order_id, "plan_id": None,
+                    "recalled": [{"confirmation_id": row["id"],
+                                  "stop_order_id": row["stop_order_id"],
+                                  "contract_id": row["contract_id"],
+                                  "outcome": "unplaceable",
+                                  "reason": "no_free_break"}
+                                 for row in pending],
+                    "revised": False,
+                }
+
+            plan = self._create_plan_locked(conn, actor)
+            plan_id = plan.plan_id
+            plan_items = _plan_items(conn, plan_id)
+            eps = _episode_positions(conn)
+            contract_rows = {row["id"]: row for row in _contract_rows(conn)}
+            claimed_slots = {
+                row["slot_id"] for row in conn.execute(
+                    "SELECT slot_id FROM claims WHERE active = 1")
+            }
+            taken: set[tuple[str, int]] = set()
+            recalled: list[dict] = []
+            for row in sorted(
+                pending,
+                key=lambda r: (
+                    -contract_rows[r["contract_id"]]["priority"]
+                    if r["contract_id"] in contract_rows else 0,
+                    eps.get(r["episode_id"], 0), r["id"],
+                ),
+            ):
+                choice = self._pick_recall_item(
+                    conn, plan_items, row, eps, contract_rows, claimed_slots,
+                    taken, set(_stop_pairs(conn)),
+                )
+                if choice is None:
+                    reason = (
+                        "contract_missing" if row["contract_id"] not in contract_rows
+                        else "no_compliant_break"
+                    )
+                    # Distinguish "the contract has already met its target
+                    # again" (e.g. another make-good or a late play arrived)
+                    # from "no break fits".
+                    if row["contract_id"] in contract_rows:
+                        accounting = _contract_accounting(conn)
+                        spec = next(
+                            (c for c in _contract_specs(conn, accounting)
+                             if c.id == row["contract_id"]), None)
+                        if spec is not None and spec.remaining_total <= 0:
+                            reason = "demand_already_met"
+                    self._record_recall(conn, row, plan_id, "unplaceable",
+                                        {"reason": reason})
+                    recalled.append({"confirmation_id": row["id"],
+                                     "stop_order_id": row["stop_order_id"],
+                                     "outcome": "unplaceable",
+                                     "reason": reason, "plan_id": plan_id})
+                    continue
+                item, choice_episode = choice
+                taken.add((item["slot_id"], item["position"]))
+                self._record_recall(
+                    conn, row, plan_id, "planned",
+                    {"slot_id": item["slot_id"],
+                     "creative_id": item["creative_id"],
+                     "position": item["position"],
+                     "episode_id": choice_episode},
+                )
+                recalled.append({
+                    "confirmation_id": row["id"],
+                    "stop_order_id": row["stop_order_id"],
+                    "outcome": "planned",
+                    "contract_id": row["contract_id"],
+                    "slot_id": item["slot_id"],
+                    "creative_id": item["creative_id"],
+                    "plan_id": plan_id,
+                })
+            self.db.audit(
+                conn, actor, "recall_run", "stop_order", str(stop_order_id),
+                {"plan_id": plan_id,
+                 "planned": sum(1 for r in recalled if r["outcome"] == "planned"),
+                 "unplaceable": sum(1 for r in recalled
+                                     if r["outcome"] == "unplaceable")},
+            )
+            return {"stop_order_id": stop_order_id, "plan_id": plan_id,
+                    "recalled": recalled,
+                    "revised": any(r["outcome"] == "planned" for r in recalled)}
+
+    def _pending_recalls(self, conn: sqlite3.Connection,
+                         stop_order_id: int) -> list[sqlite3.Row]:
+        return list(conn.execute(
+            "SELECT sc.* FROM stop_confirmations sc "
+            "WHERE sc.stop_order_id = ? AND sc.released = 1 "
+            "AND NOT EXISTS (SELECT 1 FROM recall_placements rp "
+            "                WHERE rp.confirmation_id = sc.id "
+            "                AND rp.outcome = 'planned') "
+            "AND NOT EXISTS (SELECT 1 FROM effective_facts ef "
+            "                WHERE ef.claim_id = sc.claim_id "
+            "                  AND ef.position = sc.claim_item_position "
+            "                  AND ef.counts = 1) "
+            "ORDER BY sc.id",
+            (stop_order_id,),
+        ))
+
+    def _pick_recall_item(self, conn: sqlite3.Connection,
+                         plan_items: list[sqlite3.Row],
+                         confirmation: sqlite3.Row, eps: dict[str, int],
+                         contract_rows: dict[str, sqlite3.Row],
+                         claimed_slots: set[str],
+                         taken: set[tuple[str, int]],
+                         withdrawn: set[tuple[str, str]]):
+        """Choose the plan placement that carries the recalled play.
+
+        The fresh plan already satisfies every rule; this only matches one
+        unspoken-for placement of the stopped position's contract to the
+        position, preferring the issue it was withdrawn from, then the
+        earliest issue in the contract's window.
+        """
+        contract_id = confirmation["contract_id"]
+        contract = contract_rows.get(contract_id)
+        if contract is None:
+            return None
+        # The confirmed position's own issue may have exhausted its cap for
+        # this contract; the make-good is still the same contractual demand,
+        # so it may land in any issue the contract covers.
+        allowed = set(json.loads(contract["episode_ids"]))
+        creative_ids = set(json.loads(contract["creative_ids"]))
+        slot_episode = {
+            row["id"]: row["episode_id"]
+            for row in conn.execute("SELECT id, episode_id FROM slots")
+        }
+        candidates = []
+        for item in plan_items:
+            if item["contract_id"] != contract_id:
+                continue
+            if (item["slot_id"], item["position"]) in taken:
+                continue
+            if item["slot_id"] in claimed_slots:
+                continue
+            episode_id = slot_episode.get(item["slot_id"])
+            if episode_id not in allowed:
+                continue
+            if creative_ids and item["creative_id"] not in creative_ids:
+                continue
+            if (item["creative_id"], episode_id) in withdrawn:
+                continue
+            candidates.append((item, episode_id))
+        if not candidates:
+            return None
+
+        def rank(pair):
+            item, episode_id = pair
+            return (
+                0 if episode_id == confirmation["episode_id"] else 1,
+                eps.get(episode_id, 0), item["creative_id"], item["slot_id"],
+                item["position"],
+            )
+
+        item, _episode_id = min(candidates, key=rank)
+        return item, slot_episode[item["slot_id"]]
+
+    def _record_recall(self, conn: sqlite3.Connection, confirmation: sqlite3.Row,
+                       plan_id: int | None, outcome: str, detail: dict) -> None:
+        conn.execute(
+            "INSERT INTO recall_placements(confirmation_id, stop_order_id, "
+            "contract_id, episode_id, slot_id, creative_id, plan_id, outcome, "
+            "detail, decided_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (confirmation["id"], confirmation["stop_order_id"],
+             confirmation["contract_id"], confirmation["episode_id"],
+             detail.get("slot_id"), detail.get("creative_id"), plan_id,
+             outcome, _json(detail), utcnow()),
+        )
+        self.db.audit(
+            conn, "system", "recall", "stop_confirm", str(confirmation["id"]),
+            {"outcome": outcome, **detail},
+        )
 
     # -- status ----------------------------------------------------------
 

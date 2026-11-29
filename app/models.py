@@ -199,6 +199,86 @@ class PlaybackFactOut(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Stop / withdrawal orders ("撤播单")
+# ---------------------------------------------------------------------------
+
+
+class StopOrderIn(_In):
+    """Body for POST /stop-orders.
+
+    ``request_no`` is the operator's idempotency key: re-sending the same
+    number with the same creative and affected issues returns the original
+    order; the same number with different content is refused.
+    """
+
+    request_no: str = Field(min_length=1, description="Operator idempotency key")
+    creative_id: str = Field(min_length=1)
+    episode_ids: list[str] = Field(
+        min_length=1, description="The issues the creative is withdrawn from"
+    )
+
+    @field_validator("episode_ids")
+    @classmethod
+    def _unique_episodes(cls, value: list[str]) -> list[str]:
+        return _unique(value)
+
+
+class StopOrderOut(BaseModel):
+    stop_order_id: int
+    request_no: str
+    creative_id: str
+    episode_ids: list[str]
+    status: str
+    accepted_at: str
+    replayed: bool = False
+    # Confirmed stop positions: never broadcast, removed from the playlist.
+    confirmed_positions: int = 0
+    # Positions still awaiting the player's confirmation.
+    pending_positions: int = 0
+    released_occupancy: int = 0
+
+
+class StopPositionOut(BaseModel):
+    """One claimed position the withdrawal order applies to."""
+
+    stop_order_id: int
+    claim_id: int
+    slot_id: str
+    episode_id: str
+    claim_item_position: int
+    creative_id: str
+    contract_id: str | None
+    # pending_player | confirmed | aired
+    state: str
+    # accepted | confirmed | report_recorded | not_played | superseded | None
+    outcome: str | None = None
+    confirmation_id: int | None = None
+    confirmed_at: str | None = None
+    released: bool = False
+    facts: list[dict] = Field(default_factory=list)
+    recall: dict | None = None
+
+
+class StopConfirmIn(_In):
+    """Body for POST /stop-orders/{id}/confirmations.
+
+    One line per position inside a claimed segment that was never broadcast
+    and has been taken off the player's local playlist.
+    """
+
+    claim_id: int
+    confirmation_id: str = Field(min_length=1, description="Player idempotency key")
+    positions: list[int] = Field(min_length=1)
+
+    @field_validator("positions")
+    @classmethod
+    def _unique_positions(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("positions contains duplicates")
+        return value
+
+
+# ---------------------------------------------------------------------------
 # Audit
 # ---------------------------------------------------------------------------
 

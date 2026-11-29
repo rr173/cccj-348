@@ -23,6 +23,7 @@ The module is pure: no database, no clock, no I/O.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Iterable
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
@@ -58,11 +59,17 @@ class ContractSpec:
     creative_ids: frozenset[str]  # empty means: any creative of the client
     remaining_total: int
     remaining_per_episode: dict[str, int] = field(default_factory=dict)
+    # Optional extra per-creative allowance, on top of the contract's own
+    # rules.  The recall path uses it to fence off a withdrawn creative while
+    # still letting the contract use any other compliant creative of its own.
+    creative_allocations: dict[str, int] = field(default_factory=dict)
 
     def eligible_creative(self, creative: CreativeSpec) -> bool:
         if creative.client_id != self.client_id:
             return False
         if self.creative_ids and creative.id not in self.creative_ids:
+            return False
+        if self.creative_allocations and creative.id not in self.creative_allocations:
             return False
         return True
 
@@ -103,6 +110,7 @@ def _build_vars(
     slots: list[SlotSpec],
     contracts: list[ContractSpec],
     creatives: dict[str, CreativeSpec],
+    per_creative: bool = False,
 ) -> list[_Var]:
     """One variable per (contract, slot, creative class).
 
@@ -110,7 +118,9 @@ def _build_vars(
     interchangeable for every constraint in the model (a slot takes at most
     one creative of a client and at most one of a category), so they collapse
     to a single representative.  This keeps the MILP small without losing any
-    feasible schedule.
+    feasible schedule.  The exception is a withdrawal: it fences off one
+    *creative*, so ``per_creative`` keeps one class per creative (and so does
+    a contract carrying an explicit per-creative allowance).
     """
     variables: list[_Var] = []
     for contract in contracts:
@@ -123,10 +133,19 @@ def _build_vars(
         ]
         if not eligible:
             continue
-        # representative per (category, duration); sorted() means min id wins
-        classes: dict[tuple[str, int], CreativeSpec] = {}
-        for creative in eligible:
-            classes.setdefault((creative.category, creative.duration_seconds), creative)
+        classes: dict[tuple[str, str], CreativeSpec] = {}
+        if per_creative or contract.creative_allocations:
+            # Do not let two creatives with the same category collapse into
+            # one representative: the withdrawal is creative-specific.
+            for creative in eligible:
+                classes[(creative.id, "")] = creative
+        else:
+            # representative per (category, duration); sorted() means min id
+            # wins
+            for creative in eligible:
+                classes.setdefault(
+                    (creative.category, str(creative.duration_seconds)), creative
+                )
 
         for si, slot in enumerate(slots):
             if slot.capacity_seconds <= 0 or slot.max_items <= 0:
@@ -135,8 +154,8 @@ def _build_vars(
                 continue
             if contract.remaining_per_episode.get(slot.episode_id, 0) <= 0:
                 continue
-            for (category, duration), creative in sorted(classes.items()):
-                if duration > slot.capacity_seconds:
+            for _key, creative in sorted(classes.items()):
+                if creative.duration_seconds > slot.capacity_seconds:
                     continue
                 variables.append(
                     _Var(
@@ -144,8 +163,8 @@ def _build_vars(
                         slot_index=si,
                         creative_id=creative.id,
                         client_id=creative.client_id,
-                        category=category,
-                        duration=duration,
+                        category=creative.category,
+                        duration=creative.duration_seconds,
                         priority=contract.priority,
                     )
                 )
@@ -192,6 +211,7 @@ def _base_rows(
     slot_category: dict[tuple[int, str], list[int]] = {}
     contract_vars: dict[str, list[int]] = {}
     contract_episode: dict[tuple[str, str], list[int]] = {}
+    contract_creative: dict[tuple[str, str], list[int]] = {}
     episode_of_slot = {i: s.episode_id for i, s in enumerate(slots)}
     contract_by_id = {c.id: c for c in contracts}
 
@@ -202,6 +222,9 @@ def _base_rows(
         contract_vars.setdefault(var.contract_id, []).append(vi)
         contract_episode.setdefault(
             (var.contract_id, episode_of_slot[var.slot_index]), []
+        ).append(vi)
+        contract_creative.setdefault(
+            (var.contract_id, var.creative_id), []
         ).append(vi)
 
     # 1. capacity in seconds per slot
@@ -232,6 +255,13 @@ def _base_rows(
     for (contract_id, episode_id), idxs in contract_episode.items():
         cap = contract_by_id[contract_id].remaining_per_episode.get(episode_id, 0)
         rows.add({i: 1.0 for i in idxs}, -np.inf, float(cap))
+    # 7. optional per-creative allowance (used to fence off withdrawn material)
+    for (contract_id, creative_id), idxs in contract_creative.items():
+        allowances = contract_by_id[contract_id].creative_allocations
+        if not allowances:
+            continue
+        rows.add({i: 1.0 for i in idxs}, -np.inf,
+                 float(allowances.get(creative_id, 0)))
 
     return rows
 
@@ -273,6 +303,8 @@ def solve_lexicographic(
     slots: list[SlotSpec],
     contracts: list[ContractSpec],
     creatives: list[CreativeSpec],
+    suppress: Iterable[tuple[str, str]] = (),
+    avoid: Iterable[str] = (),
 ) -> PlanResult:
     """Return an optimal plan over ``slots``.
 
@@ -280,9 +312,30 @@ def solve_lexicographic(
     which is also the order placements are emitted in.  ``contracts`` carry
     *remaining* demand: the caller has already subtracted plays that happened
     and items sitting in unreported player claims.
+
+    ``suppress`` holds ``(creative_id, episode_id)`` pairs that must not be
+    placed anywhere - a stop withdrawal.  The objective, priorities and every
+    break/contract constraint stay exactly as they are; only the withdrawn
+    material is fenced off, so a contract may still be served by another
+    compliant creative of its own.
+
+    ``avoid`` is a pure tie-break applied *after* every priority tier has
+    been pinned and the earliest breaks have been filled: among equally
+    optimal plans it prefers creatives outside the set.  It never changes the
+    lexicographic optimum; it only makes a make-good substitution
+    deterministic.
     """
+    blocked = set(suppress)
+    avoided = set(avoid)
     creative_by_id = {c.id: c for c in creatives}
-    variables = _build_vars(slots, contracts, creative_by_id)
+    variables = _build_vars(slots, contracts, creative_by_id,
+                            per_creative=bool(blocked))
+    if blocked:
+        episode_of_slot = {i: s.episode_id for i, s in enumerate(slots)}
+        variables = [
+            v for v in variables
+            if (v.creative_id, episode_of_slot[v.slot_index]) not in blocked
+        ]
     tiers = sorted({c.priority for c in contracts}, reverse=True)
 
     if not variables:
@@ -322,6 +375,14 @@ def solve_lexicographic(
         used = int(round(float(coef @ x)))
         if used:
             pinned.append(LinearConstraint(coef.reshape(1, -1), [used], [used]))
+
+    if avoided:
+        # Same optimum, different creative: prefer the non-withdrawn one.
+        coef = np.array(
+            [0.0 if v.creative_id in avoided else 1.0 for v in variables],
+            dtype=float,
+        )
+        x = _solve(variables, base, coef, pinned)
 
     assert x is not None
     placements: list[Placement] = []

@@ -89,6 +89,10 @@ Rules enforced everywhere:
 | `POST /claims/{id}/corrections` | Late corrections (audited) |
 | `POST /claims/{id}/return` | Return/release a whole segment |
 | `GET /facts?contract_id=&claim_id=` | Effective broadcast facts |
+| `POST /stop-orders`, `GET /stop-orders`, `GET /stop-orders/{id}` | Withdrawal orders (撤播单) |
+| `GET /stop-orders/{id}/positions`, `GET /stop-orders/positions`, `GET /stop-orders/pending-positions` | Affected positions, their last outcome / what still awaits the player |
+| `POST /stop-orders/{id}/confirmations` | Player confirms positions never aired and were taken off the playlist |
+| `POST /stop-orders/{id}/recall`, `POST /stop-orders/recall` | Re-plan the freed demand (one order / all orders) |
 | `GET /status` | Commitment, achieved, planned and gap per contract |
 | `GET /audit?entity=&entity_id=` | Operator/player audit trail |
 | `POST /share/contracts` | Register fixed per-play share and commitment cap |
@@ -195,6 +199,10 @@ Re-runnable examples and tests:
 # original planning story (in-process)
 .venv/bin/python -m examples.demo
 
+# stop withdrawal: mixed break, one position stopped, the other still aired,
+# freed demand re-planned on a compliant creative (in-process, re-runnable)
+.venv/bin/python -m examples.stop_demo
+
 # full two-process settlement story over real HTTP: starts both uvicorn
 # processes itself, including a lost acknowledgement and a correction that
 # moves a share between stations
@@ -203,6 +211,52 @@ Re-runnable examples and tests:
 # tests (the external party is replaced by an in-memory fake)
 .venv/bin/pytest -q
 ```
+
+## Stop withdrawal orders (撤播单)
+
+Operators can pull one creative from selected issues while leaving its other
+issues untouched.  `POST /stop-orders` takes `request_no`, `creative_id` and
+`episode_ids`; the order number is an idempotency key — the same number with
+the same content returns the original order (`replayed: true`), and the same
+number with different content is refused (`409 stop_order_conflict`).
+
+* **Accepted means fenced off.**  Once accepted, the (creative, issue) pairs
+  can no longer enter a new plan, and a not-yet-claimed segment that still
+  contains the creative cannot be handed out: a batch claim fails as a whole
+  (`409 slot_withdrawn`) so a partially withdrawn claim is never written.
+  Segments with no withdrawn item are still claimed normally.
+* **Already-claimed segments** stay with the player.  `GET
+  /stop-orders/{id}/positions` lists every claimed position the order can
+  affect, with its state (`pending_player`, `confirmed`, `aired`, `reported`,
+  `closed`) and the player's last recorded outcome; `GET
+  /stop-orders/pending-positions` lists what still awaits a confirmation.
+* **Confirming a stop** (`POST /stop-orders/{id}/confirmations`) records, per
+  position, that it never aired and has been removed from the local playlist.
+  It never creates a play or a share, and withdraw-alone frees nothing: only
+  an accepted confirmation releases that position's *pending-play* occupancy.
+  Confirmations are idempotent; overlapping orders hitting one position
+  release it once.  The segment stays locked — a confirmation does not free
+  the break for someone else, and a whole-segment return still follows the
+  existing rule.
+* **Re-planning the freed demand** (`POST /stop-orders/{id}/recall`) runs a
+  fresh ordinary plan — same lexicographic contract priorities, episode
+  windows, per-episode caps, capacity and exclusivity, with the withdrawn
+  pairs suppressed — and pins the freed play to its contract's placement.
+  Live claims stay untouched; only free breaks are used.  The make-good may
+  use any other compliant creative of the same contract.  It is idempotent
+  per confirmation and reports `unplaceable` reasons (`no_free_break`,
+  `demand_already_met`, `no_compliant_break`, …) honestly.  `POST
+  /stop-orders/recall` sweeps every order.
+* **Ordering with broadcast facts.**  A report recorded before the
+  confirmation wins: the confirmation is refused (`409
+  position_already_reported`).  A confirmation recorded first pins that
+  position to `not_played`, so a late whole-segment report still records the
+  *other* positions truthfully while the stopped one stays unplayed.  A whole
+  segment return or report ends the wait for all its positions.
+* Everything is persisted in the same SQLite database, so orders, pending
+  positions and unplaced recalls survive a restart; writes are serialised
+  with claims, reports and plans, so concurrent submissions follow the same
+  ordering.
 
 ## The re-runnable case (`examples/demo.py`)
 
@@ -220,3 +274,28 @@ Re-runnable examples and tests:
 
 The demo also covers duplicate-report idempotency and the audit trail
 (`claim → report → correct → return`).
+
+## The withdrawal case (`examples/stop_demo.py`)
+
+A re-runnable, in-process story for the stop feature. It shows exactly the
+mixed-segment scenario the brief asks for:
+
+1. `E1-A` is a mixed break: high-priority `H1` and low-priority `L1`. The
+   player claims it, so both positions are reserved, not played.
+2. The operator submits a stop order for `L1` in `E1`; resending the same
+   number/content returns the original order, changed content is refused.
+   Withdrawing alone frees nothing — `KL` is still reserved.
+3. The player confirms only `L1`'s position: never aired, off the playlist.
+   `KL`'s pending occupancy is released; `H1` stays reserved and the segment
+   stays locked.
+4. `POST /stop-orders/1/recall` re-plans the freed `KL` play through the
+   normal planner. It lands on **`L2`**, `KL`'s other compliant creative
+   (different exclusive category), in `E2-A`; `L1` is never re-planned into
+   `E1`.
+5. A late whole-segment report records `H1` as actually played and the
+   confirmed position as `not_played`: a stop produces no play and no share,
+   but the other position's broadcast truth is still captured.
+6. The recalled segment is claimed and reported; `KH` and `KL` both finish at
+   1/1 with no gap.
+
+Run it with `.venv/bin/python -m examples.stop_demo`.

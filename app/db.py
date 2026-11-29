@@ -161,6 +161,68 @@ CREATE TABLE IF NOT EXISTS effective_facts (
     PRIMARY KEY (claim_id, position)
 );
 
+-- ---------------------------------------------------------------------------
+-- Stop / withdrawal orders ("撤播单")
+-- ---------------------------------------------------------------------------
+
+-- One operator withdrawal order, idempotent on ``request_no``.  The payload
+-- hash detects the same number with different content.  ``status`` stays
+-- ``accepted``: a withdrawal is a standing instruction, not a workflow.
+CREATE TABLE IF NOT EXISTS stop_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_no TEXT NOT NULL UNIQUE,
+    creative_id TEXT NOT NULL REFERENCES creatives(id),
+    episode_ids TEXT NOT NULL,          -- JSON list, the affected issues
+    payload_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('accepted')),
+    accepted_at TEXT NOT NULL
+);
+
+-- Affected issue of a stop order.
+CREATE TABLE IF NOT EXISTS stop_order_episodes (
+    stop_order_id INTEGER NOT NULL REFERENCES stop_orders(id),
+    episode_id TEXT NOT NULL REFERENCES episodes(id),
+    PRIMARY KEY (stop_order_id, episode_id)
+);
+
+-- One row per player-confirmed position: the item was never broadcast and
+-- has been taken off the local playlist.  ``slot_id``/``claim_id`` make the
+-- "still waiting for the player" query cheap; ``claim_item_position`` is the
+-- position inside the claimed segment.  ``released`` flips once when the
+-- stop confirmation released the position's pending-play occupancy.
+CREATE TABLE IF NOT EXISTS stop_confirmations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stop_order_id INTEGER NOT NULL REFERENCES stop_orders(id),
+    claim_id INTEGER NOT NULL REFERENCES claims(id),
+    slot_id TEXT NOT NULL,
+    claim_item_position INTEGER NOT NULL,
+    creative_id TEXT NOT NULL,
+    contract_id TEXT,
+    episode_id TEXT NOT NULL,
+    confirmation_key TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (claim_id, claim_item_position)
+);
+
+CREATE INDEX IF NOT EXISTS ix_stop_conf_claim ON stop_confirmations(claim_id);
+
+-- Where a recalled play was finally placed (or why it could not be).  Kept
+-- for the final outcome of each position and for the audit trail.
+CREATE TABLE IF NOT EXISTS recall_placements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    confirmation_id INTEGER NOT NULL REFERENCES stop_confirmations(id),
+    stop_order_id INTEGER NOT NULL REFERENCES stop_orders(id),
+    contract_id TEXT,
+    episode_id TEXT NOT NULL,
+    slot_id TEXT,
+    creative_id TEXT,
+    plan_id INTEGER,
+    outcome TEXT NOT NULL CHECK (outcome IN ('planned','unplaceable')),
+    detail TEXT NOT NULL DEFAULT '{}',
+    decided_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,

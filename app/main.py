@@ -26,6 +26,8 @@ from .models import (
     ShareContractIn,
     ShareStationIn,
     SlotIn,
+    StopConfirmIn,
+    StopOrderIn,
 )
 from .payout_client import PayoutGateway
 from .service import Service, ServiceError
@@ -160,6 +162,55 @@ def create_app(db_path: str | None = None, gateway=None) -> FastAPI:
     @app.get("/claims/{claim_id}/reports")
     def list_reports(claim_id: int) -> list[dict]:
         return service.list_reports(claim_id)
+
+    # -- stop / withdrawal orders ("撤播单") -----------------------------
+
+    @app.post("/stop-orders", status_code=201)
+    def submit_stop_order(payload: StopOrderIn) -> dict:
+        """Operator submits a withdrawal order for one creative + issues.
+
+        Same ``request_no`` and content returns the original order; the same
+        number with different content is refused (409).
+        """
+        return service.submit_stop_order(payload)
+
+    @app.get("/stop-orders")
+    def list_stop_orders() -> list[dict]:
+        return service.list_stop_orders()
+
+    @app.get("/stop-orders/pending-positions")
+    def pending_stop_positions(claim_id: int | None = None) -> list[dict]:
+        """Positions still awaiting the player's stop confirmation."""
+        return service.list_pending_stop_positions(claim_id)
+
+    @app.get("/stop-orders/positions")
+    def all_stop_positions(claim_id: int | None = None) -> list[dict]:
+        """Every affected position, with its last outcome; filter by claim id."""
+        return service.list_all_stop_positions(claim_id)
+
+    @app.get("/stop-orders/{stop_order_id}")
+    def get_stop_order(stop_order_id: int) -> dict:
+        return service.get_stop_order(stop_order_id)
+
+    @app.get("/stop-orders/{stop_order_id}/positions")
+    def stop_positions(stop_order_id: int) -> list[dict]:
+        """Every claimed position the order affects and its last outcome."""
+        return service.list_stop_positions(stop_order_id)
+
+    @app.post("/stop-orders/{stop_order_id}/confirmations", status_code=201)
+    def confirm_stop(stop_order_id: int, payload: StopConfirmIn) -> dict:
+        """Player confirms positions were never aired and left the playlist."""
+        return service.confirm_stop(stop_order_id, payload)
+
+    @app.post("/stop-orders/{stop_order_id}/recall")
+    def recall_stop_order(stop_order_id: int) -> dict:
+        """Place the demand freed by confirmed stops through normal planning."""
+        return service.recall(stop_order_id)
+
+    @app.post("/stop-orders/recall")
+    def recall_all_stop_orders() -> dict:
+        """Reconcile every order's still-unplaced recalled plays."""
+        return service.recall(None)
 
     # -- reporting -------------------------------------------------------
 
