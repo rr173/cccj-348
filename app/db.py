@@ -170,6 +170,99 @@ CREATE TABLE IF NOT EXISTS audit_log (
     entity_id TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Network revenue share ("affiliate split") and payout-on-behalf
+-- ---------------------------------------------------------------------------
+
+-- One registered contract carries one share per fully played broadcast.
+-- The share is fixed at registration; back-filling a contract simply adds a
+-- row here and the next recomputation picks up its existing real plays.
+CREATE TABLE IF NOT EXISTS share_contracts (
+    contract_id TEXT PRIMARY KEY REFERENCES contracts(id),
+    share_amount INTEGER NOT NULL CHECK (share_amount > 0), -- integer cents
+    committed_plays INTEGER NOT NULL CHECK (committed_plays > 0),
+    registered_at TEXT NOT NULL
+);
+
+-- Receiving station per (contract, episode).  The same episode can pay a
+-- different station under different contracts.  A contract can only register
+-- stations for episodes inside its own bookable window.
+CREATE TABLE IF NOT EXISTS share_stations (
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    episode_id TEXT NOT NULL REFERENCES episodes(id),
+    station_id TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    PRIMARY KEY (contract_id, episode_id)
+);
+
+-- Current revenue-share computation per contract.  ``seq`` starts at 0 and
+-- bumps on every recompute (late report, correction, registration, ...);
+-- station balances are always derived from rows whose seq is current.
+CREATE TABLE IF NOT EXISTS share_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    seq INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    computed_at TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    UNIQUE (contract_id, seq)
+);
+
+-- One counted play of the current run.  Rows are immutable history: when a
+-- recomputation moves money between stations the old run's rows stay (with an
+-- obsolete flag) and a new run's rows explain the new balances.  Each row can
+-- be traced all the way to the effective broadcast fact it came from.
+CREATE TABLE IF NOT EXISTS share_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES share_runs(id),
+    contract_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,           -- 1-based position among selected plays
+    station_id TEXT NOT NULL,
+    amount INTEGER NOT NULL,            -- cents, equals the contract's share
+    claim_id INTEGER NOT NULL,
+    fact_id INTEGER NOT NULL REFERENCES playback_events(id),
+    episode_id TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    slot_position INTEGER NOT NULL,
+    claim_item_position INTEGER NOT NULL,
+    episode_position INTEGER NOT NULL,
+    obsolete INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS ix_share_entries_run ON share_entries(run_id);
+CREATE INDEX IF NOT EXISTS ix_share_entries_station ON share_entries(station_id, obsolete);
+
+-- Payout-on-behalf requests.  ``request_no`` is the operator's idempotency key
+-- and ``remote_order_no`` is the key understood by the simulated payout party.
+-- Lifecycle: pending -> succeeded / failed; a failed/unknown remote outcome
+-- keeps the order pending and its quota occupied until explicitly resolved.
+CREATE TABLE IF NOT EXISTS payouts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_no TEXT NOT NULL UNIQUE,
+    remote_order_no TEXT NOT NULL UNIQUE,
+    station_id TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    status TEXT NOT NULL CHECK (status IN ('pending','succeeded','failed')),
+    idempotency_hash TEXT NOT NULL,     -- detects same request_no, other content
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    last_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ix_payouts_station ON payouts(station_id, status);
+
+-- Every interaction with the simulated payout party, including retries after
+-- a lost acknowledgement, so reconciliation can show what was sent and when.
+CREATE TABLE IF NOT EXISTS payout_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payout_id INTEGER NOT NULL REFERENCES payouts(id),
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,                 -- submit / query / resolve
+    outcome TEXT NOT NULL,              -- accepted / succeeded / failed / unknown / error
+    detail TEXT NOT NULL
+);
 """
 
 

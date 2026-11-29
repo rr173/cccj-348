@@ -21,16 +21,27 @@ from .models import (
     EpisodeIn,
     PlanOut,
     ClaimRequest,
+    PayoutIn,
     ReportIn,
+    ShareContractIn,
+    ShareStationIn,
     SlotIn,
 )
+from .payout_client import PayoutGateway
 from .service import Service, ServiceError
+from .splits import SplitError, SplitService
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(db_path: str | None = None, gateway=None) -> FastAPI:
     path = db_path or os.environ.get("ADPLAN_DB", "./data/adplan.db")
     database = Database(path)
     service = Service(database)
+    # The payout party is a separate process; tests inject a fake gateway.
+    if gateway is None:
+        gateway = PayoutGateway(
+            os.environ.get("PAYOUT_GATEWAY_URL", "http://127.0.0.1:8100")
+        )
+    split_service = SplitService(database, gateway)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -38,20 +49,30 @@ def create_app(db_path: str | None = None) -> FastAPI:
         database.close()
 
     app = FastAPI(
-        title="Ad-break planning service",
-        version="1.0.0",
+        title="Ad-break planning and affiliate settlement service",
+        version="2.0.0",
         description=(
-            "Plans ad breaks against contracted play counts. Plays are settled "
-            "by what actually aired, not by being scheduled. No audio and no "
-            "billing."
+            "Plans ad breaks against contracted play counts, settles plays by "
+            "what actually aired, computes the network's per-station revenue "
+            "share, and requests payouts through a separate payout party. "
+            "No audio and no real money."
         ),
         lifespan=lifespan,
     )
     app.state.db = database
     app.state.service = service
+    app.state.split_service = split_service
 
     @app.exception_handler(ServiceError)
     async def _service_error(_request: Request, exc: ServiceError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status,
+            content={"error": {"code": exc.code, "message": exc.message,
+                               "detail": exc.detail}},
+        )
+
+    @app.exception_handler(SplitError)
+    async def _split_error(_request: Request, exc: SplitError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status,
             content={"error": {"code": exc.code, "message": exc.message,
@@ -154,6 +175,69 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.get("/audit")
     def audit(entity: str | None = None, entity_id: str | None = None) -> list[dict]:
         return service.list_audit(entity, entity_id)
+
+    # -- revenue share ---------------------------------------------------
+
+    @app.post("/share/contracts", status_code=201)
+    def register_share_contract(payload: ShareContractIn) -> dict:
+        return split_service.register_share_contract(payload)
+
+    @app.post("/share/stations", status_code=201)
+    def register_share_station(payload: ShareStationIn) -> dict:
+        return split_service.register_station(payload)
+
+    @app.get("/share/runs")
+    def share_runs(contract_id: str | None = None) -> list[dict]:
+        return split_service.list_runs(contract_id)
+
+    @app.post("/share/recompute")
+    def share_recompute(contract_id: str | None = None) -> list[dict]:
+        return split_service.recompute(contract_id)
+
+    @app.get("/share/entries")
+    def share_entries(contract_id: str | None = None,
+                      station_id: str | None = None,
+                      include_obsolete: bool = False) -> list[dict]:
+        return split_service.list_entries(contract_id, station_id,
+                                          include_obsolete)
+
+    @app.get("/share/stations/balances")
+    def station_balances() -> list[dict]:
+        return split_service.station_balances()
+
+    @app.get("/share/stations/{station_id}/ledger")
+    def station_ledger(station_id: str,
+                       include_obsolete: bool = False) -> dict:
+        return split_service.station_ledger(station_id, include_obsolete)
+
+    # -- payouts on behalf -----------------------------------------------
+
+    @app.post("/payouts", status_code=201)
+    def request_payout(payload: PayoutIn,
+                       simulate: str | None = Query(default=None)) -> dict:
+        return split_service.request_payout(payload, simulate=simulate)
+
+    @app.get("/payouts")
+    def list_payouts(station_id: str | None = None,
+                     status: str | None = None) -> list[dict]:
+        return split_service.list_payouts(station_id, status)
+
+    @app.get("/payouts/by-request/{request_no}")
+    def payout_by_request(request_no: str) -> dict:
+        return split_service.get_payout_by_request(request_no)
+
+    @app.post("/payouts/by-request/{request_no}/replay")
+    def replay_payout(request_no: str,
+                      simulate: str | None = Query(default=None)) -> dict:
+        return split_service.replay_payout(request_no, simulate=simulate)
+
+    @app.get("/payouts/{payout_id}")
+    def get_payout(payout_id: int) -> dict:
+        return split_service.get_payout(payout_id)
+
+    @app.post("/payouts/{payout_id}/query")
+    def query_payout(payout_id: int) -> dict:
+        return split_service.query_payout(payout_id)
 
     @app.get("/health")
     def health() -> dict:

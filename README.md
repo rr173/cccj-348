@@ -1,9 +1,11 @@
-# Ad-break planning service
+# Ad-break planning and affiliate settlement service
 
 A small FastAPI + SQLite service that plans advertising breaks against
-contracted **play counts**. A play is settled by what the player reports it
-actually broadcast — being queued in a plan is not a play. No audio is handled
-and no money moves here.
+contracted **play counts**, settles plays against what the player reports it
+actually broadcast, computes the network's **revenue share** owed to the
+affiliate stations that air the programmes, and requests **payouts on behalf**
+through a separate simulated payout party. No audio is handled and no real
+money moves.
 
 ## Model
 
@@ -13,6 +15,10 @@ and no money moves here.
 | Slot | An ad break inside an episode: integer `capacity_seconds` and `max_items`. |
 | Creative | Fixed integer `duration_seconds`, a `client_id`, and one exclusive `exclusive_category`. |
 | Contract | A client's commitment: `required_plays` over a set of `episode_ids`, a `per_episode_cap`, a `priority`, and optionally a whitelist of its own creatives. |
+| Share contract | A fixed integer-cent share per counted full play, registered once per contract, capped at `committed_plays`. |
+| Share station | The station that receives a contract's share for one bookable episode. The same episode can pay different stations under different contracts. |
+| Payout | A payout-on-behalf order keyed by an operator `request_no` and a remote `remote_order_no`. |
+
 
 Rules enforced everywhere:
 
@@ -85,23 +91,117 @@ Rules enforced everywhere:
 | `GET /facts?contract_id=&claim_id=` | Effective broadcast facts |
 | `GET /status` | Commitment, achieved, planned and gap per contract |
 | `GET /audit?entity=&entity_id=` | Operator/player audit trail |
+| `POST /share/contracts` | Register fixed per-play share and commitment cap |
+| `POST /share/stations` | Register the receiving station for a contract × episode |
+| `POST /share/recompute`, `GET /share/runs` | Recompute shares / inspect append-only runs |
+| `GET /share/entries?contract_id=&station_id=&include_obsolete=` | Counted plays, each traced to a fact |
+| `GET /share/stations/balances` | Per-station accrued/paid/in-flight/receivable/deductible |
+| `GET /share/stations/{id}/ledger` | A station's balance plus its locating detail |
+| `POST /payouts`, `GET /payouts`, `GET /payouts/{id}` | Payout requests and orders |
+| `POST /payouts/{id}/query` | Ask the payout party for the order's result |
+| `GET /payouts/by-request/{request_no}`, `POST .../replay` | Find the original order / resend under its remote order number |
 
 Interactive docs at `/docs`.
 
+## Revenue share
+
+* `POST /share/contracts` registers a contract's share once.  The amount is a
+  **positive integer number of cents** paid for every counted full play, and
+  at most `committed_plays` plays are ever paid for that contract.  The terms
+  are fixed afterwards; re-registering returns `409 share_contract_exists`.
+* `POST /share/stations` registers, for each bookable episode, the station
+  that receives the share when a counted play airs in that episode.  The same
+  episode may therefore pay different stations under different contracts.
+  Registration is per (contract, episode) and cannot be changed once set.
+* Both endpoints can be called **after** the broadcasts happened.  Existing
+  effective full plays are picked up (back-fill); nothing has to re-air.
+* The counted plays are the first `committed_plays` of the currently
+  effective full plays in the total order
+  **episode position, episode id, slot position, slot id, claim id, in-segment
+  position**.  Each counted play pays the station registered for *its*
+  episode, so a correction or a late report can move a share from one station
+  to another.
+* Recomputation is **append-only**: every run (`GET /share/runs`) keeps its
+  entries; superseded entries get `obsolete = true` instead of being deleted,
+  so the reason for every balance change is auditable.
+* Balances per station (`GET /share/stations/balances`):
+  * `accrued` — sum of the currently counted entries;
+  * `paid` — successful payouts;
+  * `in_flight` — pending payouts still occupying quota;
+  * `receivable = max(0, accrued − paid − in_flight)`;
+  * `deductible = max(0, paid − accrued)` — an over-payment is offset by this
+    station's future income only; stations never offset each other.
+
+## Payout on behalf
+
+The payout party is a **separate service** (`app/payout_party.py`, own port
+and own SQLite database) reached over HTTP.  No real money moves.
+
+* `POST /payouts` takes `request_no`, `station_id` and a positive integer
+  `amount`.  Quota is reserved inside a serialised database transaction
+  **before** the remote call, so concurrent requests can never spend the same
+  amount: the loser gets `409 quota_exceeded`.
+* Re-sending the **same request number with the same content** returns the
+  original payout order (`replayed: true`) and never reserves twice.  The
+  same number with different content is refused (`409 request_no_conflict`).
+* The remote order number is deterministic (`PO-<request_no>`), so a retry
+  always addresses the same order.  The party accepts one order per number;
+  same-number/same-content submissions take effect exactly once.
+* Only an **explicit remote success** moves an order to `paid`; only an
+  **explicit remote failure** releases its quota.  A timeout, a lost
+  acknowledgement, a restart before the result was saved, or a remote
+  `not_found` leaves the order `pending` and still occupying quota.
+* Recovery is operator-driven: `POST /payouts/{id}/query` asks the party for
+  the result of the original order; if the answer is still missing,
+  `POST /payouts/by-request/{request_no}/replay` resends it under the same
+  remote order number.
+* The mock party also exposes `POST /orders/{order_no}/settle?simulate=...`
+  as a deterministic test/demo hook that hands down a final `succeeded` or
+  `failed` result for an order held open with `simulate=pending`; it stands
+  in for the party's real asynchronous settlement and cannot move an order
+  that already has a final result, so nothing is ever paid twice.
+
+### Why a lost acknowledgement still occupies quota
+
+The local payout row is written and its quota reserved **before** the HTTP
+call to the payout party.  If that call times out, the connection drops, or
+the service restarts before saving the response, the party may already have
+accepted the order.  Releasing the quota optimistically could therefore pay
+the same amount twice.  The order instead stays `pending` (visible in
+`in_flight`); the operator reconciles with the party using the deterministic
+remote order number, and only an explicit `failed` result releases the quota.
+
+
 ## Run
+
+Two processes, two databases:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# demo (self-contained, re-runnable, prints each step)
+# 1) the simulated payout party (separate service, port 8100)
+PAYOUT_DB=./data/payout.db .venv/bin/python -m uvicorn \
+    app.payout_party:create_app --factory --port 8100
+
+# 2) the ad-break / settlement service (port 8000)
+ADPLAN_DB=./data/adplan.db PAYOUT_GATEWAY_URL=http://127.0.0.1:8100 \
+    .venv/bin/python -m uvicorn app.main:create_app --factory --port 8000
+```
+
+Re-runnable examples and tests:
+
+```bash
+# original planning story (in-process)
 .venv/bin/python -m examples.demo
 
-# tests
-.venv/bin/pytest -q
+# full two-process settlement story over real HTTP: starts both uvicorn
+# processes itself, including a lost acknowledgement and a correction that
+# moves a share between stations
+.venv/bin/python -m examples.settlement_demo
 
-# server
-ADPLAN_DB=./data/adplan.db .venv/bin/python -m uvicorn app.main:create_app --factory --port 8000
+# tests (the external party is replaced by an in-memory fake)
+.venv/bin/pytest -q
 ```
 
 ## The re-runnable case (`examples/demo.py`)

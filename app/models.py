@@ -203,11 +203,92 @@ class PlaybackFactOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class AuditEntryOut(BaseModel):
+class AuditEntryOut(_In):
     audit_id: int
     at: str
     actor: str
     action: str
     entity: str
     entity_id: str
+    detail: dict
+
+
+# ---------------------------------------------------------------------------
+# Revenue share (network -> affiliate station split)
+# ---------------------------------------------------------------------------
+
+
+class ShareContractIn(_In):
+    """Registers the fixed per-play share for an existing contract.
+
+    ``share_amount`` is a positive integer amount of cents; the same amount is
+    paid for every counted full play, up to ``committed_plays`` plays.
+    """
+
+    contract_id: str = Field(min_length=1)
+    share_amount: int = Field(gt=0, description="Cents paid per counted full play")
+    committed_plays: int = Field(gt=0, description="At most this many plays are ever paid")
+
+
+class ShareStationIn(_In):
+    contract_id: str = Field(min_length=1)
+    episode_id: str = Field(min_length=1)
+    station_id: str = Field(min_length=1)
+
+
+class ShareEntryOut(BaseModel):
+    entry_id: int
+    contract_id: str
+    seq: int
+    ordinal: int
+    station_id: str
+    amount: int
+    episode_id: str
+    slot_id: str
+    slot_position: int
+    claim_id: int
+    fact_id: int
+    claim_item_position: int
+
+
+class StationBalanceOut(BaseModel):
+    station_id: str
+    accrued: int          # total currently counted for this station, cents
+    paid: int             # payouts that succeeded
+    in_flight: int        # approved/unknown payouts still occupying quota
+    receivable: int       # max(0, accrued - paid - in_flight)
+    deductible: int       # max(0, paid - accrued); offset by future income only
+    detail_count: int
+
+
+# ---------------------------------------------------------------------------
+# Payout on behalf
+# ---------------------------------------------------------------------------
+
+
+class PayoutIn(_In):
+    request_no: str = Field(min_length=1, description="Operator idempotency key")
+    station_id: str = Field(min_length=1)
+    amount: int = Field(gt=0, description="Positive integer amount in cents")
+
+
+class PayoutOut(BaseModel):
+    payout_id: int
+    request_no: str
+    remote_order_no: str
+    station_id: str
+    amount: int
+    status: str           # pending / succeeded / failed
+    created_at: str
+    decided_at: str | None = None
+    last_error: str | None = None
+    remote_state: str | None = None
+    replayed: bool = False
+
+
+class PayoutEventOut(BaseModel):
+    event_id: int
+    at: str
+    kind: str
+    outcome: str
     detail: dict
