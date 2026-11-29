@@ -372,3 +372,36 @@ class PayoutEventOut(BaseModel):
     kind: str
     outcome: str
     detail: dict
+
+
+# ---------------------------------------------------------------------------
+# Advertiser billing and payment application
+# ---------------------------------------------------------------------------
+
+_MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
+
+
+class EpisodeBillingMonthIn(_In):
+    """Back-fill of an issue's attribution month (YYYY-MM); fixed once set."""
+
+    billing_month: str = Field(pattern=_MONTH_PATTERN)
+
+
+class ContractPriceIn(_In):
+    """Fixed unit price per full play, in positive integer cents."""
+
+    unit_price: int = Field(gt=0, description="Cents charged per complete full play")
+
+
+class BillingCloseIn(_In):
+    """Optional explicit close month; otherwise the next natural month."""
+
+    billing_month: str | None = Field(default=None, pattern=_MONTH_PATTERN)
+
+
+class PaymentIn(_In):
+    """Operator records an advertiser payment; the serial number is unique."""
+
+    serial_no: str = Field(min_length=1)
+    client_id: str = Field(min_length=1)
+    amount: int = Field(gt=0, description="Positive integer amount in cents")

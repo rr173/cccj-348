@@ -104,6 +104,13 @@ Rules enforced everywhere:
 | `POST /payouts`, `GET /payouts`, `GET /payouts/{id}` | Payout requests and orders |
 | `POST /payouts/{id}/query` | Ask the payout party for the order's result |
 | `GET /payouts/by-request/{request_no}`, `POST .../replay` | Find the original order / resend under its remote order number |
+| `POST /billing/episodes/{id}/month` | Back-fill an issue's fixed attribution month (YYYY-MM) |
+| `POST /billing/contracts/{id}/price` | Register a contract's fixed unit price (positive integer cents) |
+| `POST /billing/close` | Close the next natural month, network-wide (or replay a closed one) |
+| `GET /billing/periods`, `GET /billing/bills`, `GET /billing/bills/{id}` | Monthly closes and their immutable bills/lines |
+| `GET /billing/clients/{id}/balance` | An advertiser's current outstanding amount and prepayment |
+| `POST /billing/payments`, `GET /billing/payments`, `GET /billing/payments/{id}` | Register payments and inspect their application trail |
+| `GET /billing/payments/by-serial/{serial_no}` | Look a payment up by its unique serial number |
 
 Interactive docs at `/docs`.
 
@@ -176,6 +183,75 @@ the same amount twice.  The order instead stays `pending` (visible in
 remote order number, and only an explicit `failed` result releases the quota.
 
 
+## Advertiser billing and payment application
+
+The network bills each **advertiser** once a calendar month and applies
+incoming payments against the resulting charge lines
+(`app/billing.py`).  The advertiser is always the contract's `client_id`.
+All amounts are integer cents.
+
+### Fixed registrations
+
+* `POST /billing/episodes/{id}/month` back-fills an issue's attribution
+  month (`YYYY-MM`).  `POST /billing/contracts/{id}/price` registers the
+  contract's fixed unit price as a **positive integer number of cents per
+  complete full play**.  Both are fixed once registered: re-sending the same
+  value is an idempotent replay, a different value is refused (`409`).
+* A play is billable only when it is an effective full play **and** both
+  registrations exist.  Missing either one holds it back; a late registration
+  or a late report is simply picked up by the next close.  Attribution always
+  follows the issue's registered month, never the report's arrival date.
+* Every effective full play is charged at the unit price, **including plays
+  beyond the contracted commitment**.  Short plays and non-plays are never
+  charged.
+
+### Monthly close
+
+* The whole network closes one month at a time.  The first close starts at
+  the earliest registered billing month; afterwards closes follow the
+  calendar one natural month at a time, and empty months are allowed
+  (`POST /billing/close`, optionally naming the month).  Skipping months is
+  refused; re-closing a closed month returns its original result.
+* Each close produces one bill per advertiser **with a fee change**, covering
+  every full play that is effective at close time, attributed to a month no
+  later than the close month and not yet booked.
+* A play's permanent identity is its **original claim number + in-segment
+  position**.  If a charged position later becomes a short play or a
+  non-play, the next bill carries a full **reversal** line (negative cents)
+  that names the bill and line number it reverses; correcting it back to a
+  full play charges it again as a new line.  Replacing only the report id
+  while the full-play state is unchanged creates no fee change.
+* Bills and lines are immutable history.  A reversal never edits an old bill:
+  the original bill keeps every original line and its original total forever,
+  and the reversed charge line is only marked `reversed`.  Lines are numbered
+  ascending by original attribution month, claim number and in-segment
+  position, and each line stores the exact fact id and player report id it was
+  booked from.
+
+### Payments and application
+
+* `POST /billing/payments` records an operator-entered payment with a unique
+  `serial_no` and a positive integer-cent amount (no bank integration).  The
+  same serial with the same content returns the original record; the same
+  serial with different content is refused (`409 payment_serial_conflict`).
+  A payment may arrive before any bill exists.
+* After each payment and each close, unallocated money is applied to the
+  advertiser's earliest open charge line in order of **bill month, then
+  in-bill line number**; payments are spent in service-arrival order.  Money
+  with no debt left is held as **prepayment**
+  (`GET /billing/clients/{id}/balance`).
+* A reversal only eliminates the charge it references.  Money previously
+  applied to that line is **released back to the original payments'**
+  available balances (each release names the application it undoes) and the
+  same sweep re-applies it; allocations on every other line are untouched.
+  `GET /billing/payments/{id}` (or `.../by-serial/{serial_no}`) traces every
+  apply and release of a payment, including the bill month and line number.
+* Every mutation runs inside the serialised database transaction, so
+  concurrent closes, payments and report corrections are equivalent to some
+  serial ordering, and all bills, payments and allocation rows survive a
+  restart.
+
+
 ## Run
 
 Two processes, two databases:
@@ -207,6 +283,11 @@ Re-runnable examples and tests:
 # processes itself, including a lost acknowledgement and a correction that
 # moves a share between stations
 .venv/bin/python -m examples.settlement_demo
+
+# two-month advertiser billing reconciliation: an old bill partially
+# reversed, the original payment released and re-applied to the new charge,
+# and every original bill face kept on file (in-process, re-runnable)
+.venv/bin/python -m examples.billing_demo
 
 # tests (the external party is replaced by an in-memory fake)
 .venv/bin/pytest -q

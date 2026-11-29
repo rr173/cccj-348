@@ -325,6 +325,139 @@ CREATE TABLE IF NOT EXISTS payout_events (
     outcome TEXT NOT NULL,              -- accepted / succeeded / failed / unknown / error
     detail TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Advertiser billing ("广告主账单") and payment application ("回款核销")
+-- ---------------------------------------------------------------------------
+
+-- The billing month (YYYY-MM) an issue's plays are attributed to.  Registered
+-- once by operations and fixed afterwards; a play without both this and its
+-- contract's unit price is held back from billing.
+CREATE TABLE IF NOT EXISTS episode_billing_months (
+    episode_id TEXT PRIMARY KEY REFERENCES episodes(id),
+    billing_month TEXT NOT NULL,
+    registered_at TEXT NOT NULL
+);
+
+-- Fixed integer-cent unit price per full play of a contract.  Every full play
+-- is charged at this price, including plays beyond the contracted commitment.
+-- Registered once and fixed afterwards.
+CREATE TABLE IF NOT EXISTS contract_prices (
+    contract_id TEXT PRIMARY KEY REFERENCES contracts(id),
+    unit_price INTEGER NOT NULL CHECK (unit_price > 0),
+    registered_at TEXT NOT NULL
+);
+
+-- One network-wide close per natural month, in an unbroken monthly sequence.
+-- A row is written even when the month has no fee changes (an "empty close").
+CREATE TABLE IF NOT EXISTS billing_periods (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    billing_month TEXT NOT NULL UNIQUE,
+    seq INTEGER NOT NULL UNIQUE,        -- 0-based, unbroken
+    closed_at TEXT NOT NULL,
+    bill_count INTEGER NOT NULL DEFAULT 0,
+    line_count INTEGER NOT NULL DEFAULT 0
+);
+
+-- One bill per advertiser per close; only advertisers with fee changes get a
+-- bill.  Bills and their lines are immutable history: a later reversal never
+-- rewrites a bill, it adds a new line pointing back at the original.
+CREATE TABLE IF NOT EXISTS bills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_id INTEGER NOT NULL REFERENCES billing_periods(id),
+    client_id TEXT NOT NULL,           -- advertiser, taken from the contract
+    billing_month TEXT NOT NULL,       -- close month ("开单月")
+    total_amount INTEGER NOT NULL,     -- signed sum of lines, preserved forever
+    created_at TEXT NOT NULL,
+    UNIQUE (period_id, client_id)
+);
+
+CREATE TABLE IF NOT EXISTS bill_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_id INTEGER NOT NULL REFERENCES bills(id),
+    line_no INTEGER NOT NULL,          -- 1-based inside the bill
+    client_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('charge','reversal')),
+    -- Signed: a charge is positive cents, its full reversal is the negative
+    -- of the referenced charge's amount.
+    amount INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active','reversed')),
+    billing_month TEXT NOT NULL,       -- the play's original attribution month
+    claim_id INTEGER NOT NULL,         -- original 领取号
+    claim_item_position INTEGER NOT NULL,  -- original 段内位置
+    episode_id TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    slot_position INTEGER NOT NULL,
+    -- The effective fact (and the player report behind it) this line was
+    -- booked from, so every line locates the evidence it was based on.
+    fact_id INTEGER NOT NULL,
+    report_id TEXT NOT NULL,
+    -- Reversal lines name the bill and line number they reverse in full.
+    reversed_bill_id INTEGER,
+    reversed_line_no INTEGER,
+    UNIQUE (bill_id, line_no)
+);
+
+CREATE INDEX IF NOT EXISTS ix_bill_lines_play
+    ON bill_lines(claim_id, claim_item_position);
+CREATE INDEX IF NOT EXISTS ix_bill_lines_client
+    ON bill_lines(client_id, status);
+
+-- One row per play ever billed, keyed by its permanent identity (original
+-- claim number + in-segment position).  It remembers the last billing action
+-- so a close can tell a real fee change (full <-> short/not) from a mere
+-- report-id replacement that leaves the full-play state untouched.
+CREATE TABLE IF NOT EXISTS billing_play_states (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id INTEGER NOT NULL,
+    claim_item_position INTEGER NOT NULL,
+    client_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    slot_id TEXT NOT NULL,
+    slot_position INTEGER NOT NULL,
+    last_kind TEXT NOT NULL CHECK (last_kind IN ('charge','reversal')),
+    last_line_id INTEGER NOT NULL,
+    last_fact_id INTEGER NOT NULL,
+    last_report_id TEXT NOT NULL,
+    last_outcome TEXT NOT NULL,
+    last_billing_month TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (claim_id, claim_item_position)
+);
+
+-- An advertiser payment registered by operations; ``serial_no`` is the unique
+-- idempotency key and the hash detects the same number with other content.
+-- Payments may arrive before any bill exists; unallocated money is prepayment.
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    serial_no TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    idempotency_hash TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
+-- The full application/release trail of one payment.  An ``apply`` row puts
+-- money on a charge line; a ``release`` row returns money of a named earlier
+-- application to the payment's available balance when that line is reversed.
+-- Rows are append-only, so every payment can be traced through every move.
+CREATE TABLE IF NOT EXISTS payment_allocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payment_id INTEGER NOT NULL REFERENCES payments(id),
+    bill_line_id INTEGER NOT NULL REFERENCES bill_lines(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('apply','release')),
+    -- For release rows: the apply row whose money is being returned.
+    released_allocation_id INTEGER,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_pay_alloc_payment ON payment_allocations(payment_id);
+CREATE INDEX IF NOT EXISTS ix_pay_alloc_line ON payment_allocations(bill_line_id);
 """
 
 

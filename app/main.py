@@ -12,15 +12,20 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
+from .billing import BillingError, BillingService
 from .db import Database
 from .models import (
+    BillingCloseIn,
     ClaimOut,
     ContractIn,
+    ContractPriceIn,
     CorrectionIn,
     CreativeIn,
+    EpisodeBillingMonthIn,
     EpisodeIn,
     PlanOut,
     ClaimRequest,
+    PaymentIn,
     PayoutIn,
     ReportIn,
     ShareContractIn,
@@ -44,6 +49,7 @@ def create_app(db_path: str | None = None, gateway=None) -> FastAPI:
             os.environ.get("PAYOUT_GATEWAY_URL", "http://127.0.0.1:8100")
         )
     split_service = SplitService(database, gateway)
+    billing_service = BillingService(database)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -64,6 +70,7 @@ def create_app(db_path: str | None = None, gateway=None) -> FastAPI:
     app.state.db = database
     app.state.service = service
     app.state.split_service = split_service
+    app.state.billing_service = billing_service
 
     @app.exception_handler(ServiceError)
     async def _service_error(_request: Request, exc: ServiceError) -> JSONResponse:
@@ -75,6 +82,14 @@ def create_app(db_path: str | None = None, gateway=None) -> FastAPI:
 
     @app.exception_handler(SplitError)
     async def _split_error(_request: Request, exc: SplitError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status,
+            content={"error": {"code": exc.code, "message": exc.message,
+                               "detail": exc.detail}},
+        )
+
+    @app.exception_handler(BillingError)
+    async def _billing_error(_request: Request, exc: BillingError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status,
             content={"error": {"code": exc.code, "message": exc.message,
@@ -289,6 +304,59 @@ def create_app(db_path: str | None = None, gateway=None) -> FastAPI:
     @app.post("/payouts/{payout_id}/query")
     def query_payout(payout_id: int) -> dict:
         return split_service.query_payout(payout_id)
+
+    # -- advertiser billing ----------------------------------------------
+
+    @app.post("/billing/episodes/{episode_id}/month", status_code=201)
+    def register_episode_month(episode_id: str,
+                               payload: EpisodeBillingMonthIn) -> dict:
+        """Back-fill an issue's fixed attribution month (YYYY-MM)."""
+        return billing_service.register_episode_month(episode_id, payload)
+
+    @app.post("/billing/contracts/{contract_id}/price", status_code=201)
+    def register_contract_price(contract_id: str,
+                                payload: ContractPriceIn) -> dict:
+        """Register the fixed integer-cent unit price per full play."""
+        return billing_service.register_contract_price(contract_id, payload)
+
+    @app.post("/billing/close")
+    def close_billing_month(payload: BillingCloseIn | None = None) -> dict:
+        """Close the next natural month (network-wide), or replay a closed one."""
+        return billing_service.close_month(payload)
+
+    @app.get("/billing/periods")
+    def billing_periods() -> list[dict]:
+        return billing_service.list_periods()
+
+    @app.get("/billing/bills")
+    def billing_bills(billing_month: str | None = None,
+                      client_id: str | None = None) -> list[dict]:
+        return billing_service.list_bills(billing_month, client_id)
+
+    @app.get("/billing/bills/{bill_id}")
+    def billing_bill(bill_id: int) -> dict:
+        return billing_service.get_bill(bill_id)
+
+    @app.get("/billing/clients/{client_id}/balance")
+    def client_billing_balance(client_id: str) -> dict:
+        return billing_service.client_balance(client_id)
+
+    @app.post("/billing/payments", status_code=201)
+    def register_payment(payload: PaymentIn) -> dict:
+        """Register an advertiser payment; the serial number is unique."""
+        return billing_service.register_payment(payload)
+
+    @app.get("/billing/payments")
+    def list_payments(client_id: str | None = None) -> list[dict]:
+        return billing_service.list_payments(client_id)
+
+    @app.get("/billing/payments/by-serial/{serial_no}")
+    def payment_by_serial(serial_no: str) -> dict:
+        return billing_service.get_payment_by_serial(serial_no)
+
+    @app.get("/billing/payments/{payment_id}")
+    def get_payment(payment_id: int) -> dict:
+        return billing_service.get_payment(payment_id)
 
     @app.get("/health")
     def health() -> dict:
